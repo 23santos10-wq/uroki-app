@@ -1,0 +1,15 @@
+{
+  "name": "Уроки",
+  "short_name": "Уроки",
+  "description": "Расписание уроков без сети: ближайший урок, кабинет и время",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#20302a",
+  "theme_color": "#20302a",
+  "lang": "ru",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}
