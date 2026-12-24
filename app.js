@@ -312,11 +312,14 @@ document.addEventListener('DOMContentLoaded', async () => {
   });
 
   $('reviewDay').addEventListener('change', () => {
-    const d = Number($('reviewDay').value);
-    if (!d) return;
+    const value = $('reviewDay').value;
+    if (value === '') return;
+    const d = Number(value);
     for (const l of pendingLessons) l.day = d;
-    const daySel = $('reviewList').querySelectorAll('.review-row select');
-    daySel.forEach((sel) => (sel.value = String(d)));
+    $('reviewList').querySelectorAll('[data-lesson-day]').forEach((sel) => {
+      sel.value = value;
+      sel.classList.remove('miss');
+    });
   });
 
   $('btnSaveReview').addEventListener('click', saveReview);
@@ -351,6 +354,25 @@ function loadScript(src) {
   });
 }
 
+async function recognizeSchedule(worker, file, day, mode) {
+  await worker.setParameters({ tessedit_pageseg_mode: mode });
+  const { data } = await worker.recognize(file);
+  const words = (data.words || []).filter((w) => w.text.trim()).map((w) => ({
+    text: w.text, x: w.bbox.x0, y: w.bbox.y0,
+    w: w.bbox.x1 - w.bbox.x0, h: w.bbox.y1 - w.bbox.y0
+  }));
+  return wordsToSchedule(words, day);
+}
+
+function recognitionScore({ lessons }) {
+  // Лишний фрагмент текста не должен перевешивать урок с найденным временем или кабинетом.
+  return lessons.reduce((score, lesson) => {
+    const knownSubject = detectSubject(lesson.subject) !== null;
+    return score + Number(knownSubject) + Number(lesson.day !== null) * 2
+      + Number(lesson.start !== null) * 2 + lesson.rooms.length;
+  }, 0);
+}
+
 async function onPhoto(e) {
   const file = e.target.files && e.target.files[0];
   e.target.value = '';
@@ -362,6 +384,7 @@ async function onPhoto(e) {
   const bar = $('ocrBar');
   const msg = $('ocrMsg');
   $('review').hidden = true;
+  pendingLessons = [];
   bar.hidden = false;
   bar.value = 0;
   msg.textContent = 'Готовлю распознавание…';
@@ -375,22 +398,24 @@ async function onPhoto(e) {
         if (m.status === 'recognizing text') bar.value = Math.round(m.progress * 100);
       }
     });
-    let data;
+    let result;
     try {
-      if (day !== null) {
-        // На фрагменте за один день номера кабинетов часто стоят отдельно от предметов.
-        await worker.setParameters({ tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT });
+      result = await recognizeSchedule(worker, file, day, Tesseract.PSM.SPARSE_TEXT);
+      if (!result.lessons.length || result.lessons.some((l) => l.day === null)) {
+        msg.textContent = 'Проверяю расположение строк и столбцов…';
+        try {
+          const alternative = await recognizeSchedule(worker, file, day, Tesseract.PSM.AUTO);
+          if (alternative.lessons.length && (!result.lessons.length || recognitionScore(alternative) > recognitionScore(result))) {
+            result = alternative;
+          }
+        } catch (error) {
+          if (!result.lessons.length) throw error;
+        }
       }
-      ({ data } = await worker.recognize(file));
     } finally {
       await worker.terminate();
     }
-
-    const words = (data.words || []).filter((w) => w.text.trim()).map((w) => ({
-      text: w.text, x: w.bbox.x0, y: w.bbox.y0,
-      w: w.bbox.x1 - w.bbox.x0, h: w.bbox.y1 - w.bbox.y0
-    }));
-    showReview(wordsToSchedule(words, day));
+    showReview(result);
   } catch (err) {
     msg.textContent = 'Не получилось распознать: ' + (err.message === 'нет сети'
       ? 'нужен интернет при первом запуске распознавания. Вставь текст вручную ниже — это работает всегда.'
@@ -406,6 +431,7 @@ function showReview(result) {
   const msg = $('ocrMsg');
   const list = $('reviewList');
   list.innerHTML = '';
+  $('reviewDay').value = '';
   pendingLessons = result.lessons;
 
   if (!result.lessons.length) {
@@ -421,14 +447,25 @@ function showReview(result) {
     row.className = 'review-row';
 
     const daySel = document.createElement('select');
+    daySel.dataset.lessonDay = '';
+    daySel.setAttribute('aria-label', 'День урока');
+    const emptyDay = document.createElement('option');
+    emptyDay.value = '';
+    emptyDay.textContent = 'Выбери день';
+    daySel.appendChild(emptyDay);
     for (const d of [1, 2, 3, 4, 5, 6, 0]) {
       const o = document.createElement('option');
       o.value = d;
       o.textContent = DAYS[d];
-      if (d === l.day) o.selected = true;
       daySel.appendChild(o);
     }
-    daySel.addEventListener('change', () => (l.day = Number(daySel.value)));
+    daySel.value = l.day === null ? '' : String(l.day);
+    daySel.classList.toggle('miss', l.day === null);
+    daySel.addEventListener('change', () => {
+      l.day = daySel.value === '' ? null : Number(daySel.value);
+      daySel.classList.toggle('miss', l.day === null);
+      $('reviewDay').value = '';
+    });
 
     const subj = document.createElement('input');
     subj.type = 'text';
@@ -495,8 +532,12 @@ function parseHM(s) {
 }
 
 async function saveReview() {
-  const lessons = pendingLessons
-    .filter((l) => l.subject && l.start != null)
+  const withSubject = pendingLessons.filter((l) => l.subject.trim());
+  if (withSubject.some((l) => l.day == null || l.start == null)) {
+    $('ocrMsg').textContent = 'Заполни день и время начала для каждого урока с названием.';
+    return;
+  }
+  const lessons = withSubject
     .map((l) => ({
       day: l.day,
       subject: l.subject.trim(),
@@ -512,8 +553,8 @@ async function saveReview() {
     $('ocrMsg').textContent = 'Нужен хотя бы один урок с предметом и временем начала.';
     return;
   }
+  await store.save(lessons);
   schedule = lessons;
-  await store.save(schedule);
   pendingLessons = [];
   $('review').hidden = true;
   $('ocrMsg').textContent = `Сохранено уроков: ${lessons.length}.`;

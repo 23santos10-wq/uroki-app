@@ -32,19 +32,20 @@ function normWord(s) {
  *  «8а», «Англ», «История» днём не считаются. */
 const DAY_EXACT = {
   'пн': 1, 'пон': 1, 'понедельник': 1,
-  'вт': 2, 'вторник': 2,
+  'вт': 2, 'втор': 2, 'вторник': 2,
   'ср': 3, 'среда': 3,
-  'чт': 4, 'четверг': 4,
-  'пт': 5, 'пятница': 5,
-  'сб': 6, 'суббота': 6,
-  'вс': 0, 'воскресенье': 0,
+  'чт': 4, 'четв': 4, 'четверг': 4,
+  'пт': 5, 'пятн': 5, 'пятница': 5,
+  'сб': 6, 'суб': 6, 'суббота': 6,
+  'вс': 0, 'воскр': 0, 'воскресенье': 0,
 };
 const DAY_SHORT = { 0: 'Вс', 1: 'Пн', 2: 'Вт', 3: 'Ср', 4: 'Чт', 5: 'Пт', 6: 'Сб' };
 
 function detectDay(text) {
   const n = normWord(text);
+  if (!Object.hasOwn(DAY_EXACT, n)) return null;
   const day = DAY_EXACT[n];
-  return day === undefined ? null : { day, short: DAY_SHORT[day] };
+  return { day, short: DAY_SHORT[day] };
 }
 
 const SUBJECT_HINTS = {
@@ -178,37 +179,44 @@ function wordsToSchedule(words, defaultDay = null) {
     if (!header || hits.size > header.hits.size) header = { line: ln, hits };
   }
 
-  if (!header || header.hits.size < 2) {
-    const titleIndex = lines.findIndex((line) => line.ws.length === 1 && detectDay(line.ws[0].text));
-    if (titleIndex >= 0) {
-      const { day } = detectDay(lines[titleIndex].ws[0].text);
-      return singleDayList(lines.slice(titleIndex + 1).flatMap((line) => line.ws), defaultDay ?? day, warnings);
-    }
-    if (defaultDay != null) return singleDayList(words, defaultDay, warnings);
-    warnings.push('Не нашёл дни на картинке. Выбери день для расписания на один день или вставь текст вручную.');
-    return { lessons: [], warnings };
+  const height = lineHeight(words);
+  let lessons = [];
+  if (header?.hits.size >= 2) {
+    // Столбцы по дням: берём центр каждого слова-дня из шапки.
+    const dayCols = Array.from(header.hits, ([day, w]) => ({ day, x: w.x + w.w / 2 }))
+      .sort((a, b) => a.x - b.x);
+    const first = dayCols[0].x;
+    const last = dayCols.at(-1).x;
+    const left = first - (dayCols[1].x - first) / 2;
+    const right = last + (last - dayCols.at(-2).x) / 2;
+    const body = lines.slice(lines.indexOf(header.line) + 1);
+    lessons = readLessonRows(body, (w) => {
+      const x = w.x + w.w / 2;
+      if (x < left || x > right) return undefined;
+      return dayCols.find((col, i) => i === dayCols.length - 1 || x <= (col.x + dayCols[i + 1].x) / 2).day;
+    }, height);
+    lessons.sort((a, b) => a.day - b.day || (a.start ?? 9999) - (b.start ?? 9999));
   }
-
-  // Столбцы по дням: берём центр каждого слова-дня из шапки
-  const dayCols = Array.from(header.hits, ([day, w]) => ({ day, x: w.x + w.w / 2 }))
-    .sort((a, b) => a.x - b.x);
-  const first = dayCols[0].x;
-  const last = dayCols.at(-1).x;
-  const left = first - (dayCols[1].x - first) / 2;
-  const right = last + (last - dayCols.at(-2).x) / 2;
-  const dayByCol = (x) => {
-    if (x < left || x > right) return null;
-    return dayCols.find((col, i) => i === dayCols.length - 1 || x <= (col.x + dayCols[i + 1].x) / 2);
-  };
-
-  const body = lines.slice(lines.indexOf(header.line) + 1);
-  const lessons = readLessonRows(body, (w) => dayByCol(w.x + w.w / 2)?.day, lineHeight(words));
-  lessons.sort((a, b) => a.day - b.day || (a.start ?? 9999) - (b.start ?? 9999));
-  if (!lessons.length) warnings.push('В сетке не нашлось уроков — проверь, что видны дни и кабинеты.');
-  if (lessons.length && lessons.some((l) => l.start === null)) {
-    warnings.push('У части уроков не нашлось времени — допиши его вручную на экране проверки.');
-  }
+  if (!lessons.length) lessons = readDaySections(lines, defaultDay, height);
+  if (!lessons.length) warnings.push('На картинке не нашлось уроков. Попробуй более чёткий снимок или вставь текст расписания.');
+  if (lessons.some((l) => l.day === null)) warnings.push('Выбери день для уроков, у которых он остался пустым.');
+  if (lessons.some((l) => l.start === null)) warnings.push('Заполни пропущенное время начала уроков.');
   return { lessons, warnings };
+}
+
+// День может быть заголовком блока или первым словом строки с уроком.
+function readDaySections(lines, defaultDay, height) {
+  const sections = [{ day: defaultDay, lines: [] }];
+  for (const line of lines) {
+    const words = [...line.ws].sort((a, b) => a.x - b.x);
+    const day = detectDay(words[0].text);
+    if (day) {
+      sections.push({ day: day.day, lines: [] });
+      words.shift();
+    }
+    if (words.length) sections.at(-1).lines.push({ cy: line.cy, ws: words });
+  }
+  return sections.flatMap((section) => readLessonRows(section.lines, () => section.day, height));
 }
 
 /** Разбирает одну строку урока (все слова строки, уже без времени).
@@ -227,7 +235,7 @@ function parseLessonLine(wordsInLine) {
   for (let i = 0; i < ws.length; i++) {
     const t = String(ws[i].text).trim();
     if (!t || NOISE_WORDS.test(t)) continue;
-    if (t === '/' || t === '|' || t === '\\') continue;
+    if (/^[\/\\|]+$/.test(t)) continue;
 
     if (isTeacherToken(t)) {
       teacherMode = true;
@@ -248,6 +256,14 @@ function parseLessonLine(wordsInLine) {
     }
 
     if (isRoomToken(t)) { rooms.push(...parseRooms(t)); continue; }
+    // В некоторых таблицах кабинет напечатан мелким шрифтом сразу за предметом.
+    const attachedRoom = t.normalize('NFKC').match(/^(.+?)[.,]?(\d{2,4}[а-яa-z]?)$/i);
+    if (attachedRoom && detectSubject(attachedRoom[1])) {
+      subjectParts.push(attachedRoom[1]);
+      rooms.push(...parseRooms(attachedRoom[2]));
+      continue;
+    }
+    if (!/\p{L}/u.test(t)) continue;
 
     subjectParts.push(t);
   }
@@ -266,7 +282,7 @@ function readLessonRows(lines, dayForWord, height) {
     const cells = new Map();
     for (const word of words) {
       const day = dayForWord(word);
-      if (day == null) continue;
+      if (day === undefined) continue;
       if (!cells.has(day)) cells.set(day, []);
       cells.get(day).push(word);
     }
@@ -311,15 +327,6 @@ function readLessonRows(lines, dayForWord, height) {
   return lessons;
 }
 
-function singleDayList(words, day, warnings) {
-  const lessons = readLessonRows(groupLines(words), (w) => detectDay(w.text) ? null : day, lineHeight(words));
-  if (lessons.some((l) => l.start == null)) {
-    warnings.push('У части уроков не нашлось времени — допиши его вручную на экране проверки.');
-  }
-  if (!lessons.length) warnings.push('Не нашёл уроков — проверь картинку или вставь текст.');
-  return { lessons, warnings };
-}
-
 function makeLesson(day, subject, rooms, time, raw) {
   return {
     day,
@@ -333,4 +340,4 @@ function makeLesson(day, subject, rooms, time, raw) {
   };
 }
 
-if (typeof module !== 'undefined') module.exports = { wordsToSchedule, detectDay, detectSubject, parseTime, groupLines, normWord, parseRooms, isRoomToken, parseLessonLine, singleDayList };
+if (typeof module !== 'undefined') module.exports = { wordsToSchedule, detectDay, detectSubject, parseTime, groupLines, normWord, parseRooms, isRoomToken, parseLessonLine };
