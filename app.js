@@ -339,11 +339,14 @@ let pendingLessons = [];
 
 function loadScript(src) {
   return new Promise((resolve, reject) => {
-    if ([...document.scripts].some((s) => s.src === src)) return resolve();
+    if (globalThis.Tesseract) return resolve();
     const s = document.createElement('script');
     s.src = src;
     s.onload = () => resolve();
-    s.onerror = () => reject(new Error('нет сети'));
+    s.onerror = () => {
+      s.remove();
+      reject(new Error('нет сети'));
+    };
     document.head.appendChild(s);
   });
 }
@@ -353,6 +356,9 @@ async function onPhoto(e) {
   e.target.value = '';
   if (!file) return;
 
+  const dayValue = $('dayIn').value;
+  const day = dayValue === '' ? null : Number(dayValue);
+  e.target.disabled = true;
   const bar = $('ocrBar');
   const msg = $('ocrMsg');
   $('review').hidden = true;
@@ -369,19 +375,28 @@ async function onPhoto(e) {
         if (m.status === 'recognizing text') bar.value = Math.round(m.progress * 100);
       }
     });
-    const { data } = await worker.recognize(file);
-    await worker.terminate();
+    let data;
+    try {
+      if (day !== null) {
+        // На фрагменте за один день номера кабинетов часто стоят отдельно от предметов.
+        await worker.setParameters({ tessedit_pageseg_mode: Tesseract.PSM.SPARSE_TEXT });
+      }
+      ({ data } = await worker.recognize(file));
+    } finally {
+      await worker.terminate();
+    }
 
-    const words = (data.words || []).map((w) => ({
+    const words = (data.words || []).filter((w) => w.text.trim()).map((w) => ({
       text: w.text, x: w.bbox.x0, y: w.bbox.y0,
       w: w.bbox.x1 - w.bbox.x0, h: w.bbox.y1 - w.bbox.y0
     }));
-    showReview(wordsToSchedule(words, Number($('dayIn').value) || null));
+    showReview(wordsToSchedule(words, day));
   } catch (err) {
     msg.textContent = 'Не получилось распознать: ' + (err.message === 'нет сети'
       ? 'нужен интернет при первом запуске распознавания. Вставь текст вручную ниже — это работает всегда.'
       : err.message);
   } finally {
+    e.target.disabled = false;
     bar.hidden = true;
     $('pickSub').textContent = 'Распознавание работает на телефоне, без сети';
   }
@@ -394,7 +409,7 @@ function showReview(result) {
   pendingLessons = result.lessons;
 
   if (!result.lessons.length) {
-    msg.textContent = (result.warnings[0] || 'Не нашёл уроков на картинке.') + ' Попробуй вставить текст вручную ниже.';
+    msg.textContent = result.warnings[0] || 'Не нашёл уроков на картинке. Попробуй вставить текст вручную ниже.';
     return;
   }
 

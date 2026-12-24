@@ -1,5 +1,6 @@
 /* Офлайн-кэш: приложение работает без сети после первого открытия. */
-const CACHE = 'uroki-v4';
+const CACHE = 'uroki-v6';
+const OCR_CACHE = 'uroki-v4-ocr';
 const FILES = ['./', './index.html', './style.css', './app.js', './ocr.js', './manifest.json', './icon.svg'];
 
 self.addEventListener('install', (e) => {
@@ -9,7 +10,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE && k !== OCR_CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
@@ -26,7 +27,7 @@ self.addEventListener('fetch', (e) => {
   if (isOcr) {
     // cache-first для распознавателя: скачали раз — дальше офлайн
     e.respondWith(
-      caches.open(CACHE + '-ocr').then((c) =>
+      caches.open(OCR_CACHE).then((c) =>
         c.match(e.request).then((hit) =>
           hit || fetch(e.request).then((res) => { c.put(e.request, res.clone()); return res; })
         )

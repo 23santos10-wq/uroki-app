@@ -1,19 +1,10 @@
 /* Распознавание расписания с картинки-сетки.
-   Слова приходят список��м с координатами. Мы раскладываем их по три:
+   Слова приходят списком с координатами. Мы раскладываем их по таблице:
    строка-шапка с днями, «предмет + кабинет» по парам строк, время
    по строкам расписания уроков.
 
    Файл не знает про OCR (Tesseract или что-то ещё) — ему нужен только
    список слов вида { text, x, y, w, h }. */
-
-const DAY_KEYS = [
-  [[/(п|пт|по)н/, ], 1, 'Пн'],
-  [[/(в|вт|вто)т?/, ], 2, 'Вт'],
-  [[/(с|ср|сре)р/, /\(ср/, /сред/], 3, 'Ср'],
-  [[/(ч|чт|чет)/, /четв/], 4, 'Чт'],
-  [[/(п|пт|пят)/, /пятн/], 5, 'Пт'],
-  [[/(с|сб|суб)/, /субб/], 6, 'Сб'],
-];
 
 /** Нормализуем слово: ё→е, убираем точки/запятые, латинские буквы, похожие на кириллицу. */
 function normWord(s) {
@@ -78,24 +69,21 @@ function detectSubject(text) {
 }
 
 /* Слова, которые в выгрузке — служебные, а не предмет и не кабинет. */
-const NOISE_WORDS = /^(весь|класс|класса|каб\.?|к\.|учитель|teacher|подгр\.?|подгруппа)$/i;
+const NOISE_WORDS = /^(весь|класс|класса|каб\.?|кабинет|к\.|учитель|teacher|подгр\.?|подгруппа|предмет|время|расписание|урок|№)$/i;
 
 /* «Баранов Е.Н.:1», «Котович С.Е.:2» — учитель с номером подгруппы. */
-const TEACHER_TOKEN = /^[А-ЯЁ][а-яё]+\s*[А-ЯЁ]\.\s*[А-ЯЁ]?\.[:：]?\d?$/;
+const TEACHER_TOKEN = /^[А-ЯЁ][а-яё]+\s*[А-ЯЁ]\.(?:\s*[А-ЯЁ]\.)?(?:[:：]\d)?$/;
+// Инициалы отдельным словом, включая искажения точек и номера подгруппы при OCR.
+const TEACHER_INITIALS = /^[А-ЯЁ]\.(?:\s*[А-ЯЁ])?[."!:\-–—：]*\d?$/;
 
 function isTeacherToken(text) {
   return TEACHER_TOKEN.test(String(text).trim()) || /^[А-ЯЁ][а-яё]+[:：]\d$/.test(String(text).trim());
 }
 
-/** Строка вида «Информ» без кабинета — это часть предмета. */
-function looksLikeSubjectStart(text) {
-  return /^[А-ЯЁа-яё]/.test(String(text).trim()) && !NOISE_WORDS.test(String(text).trim());
-}
-
 /** Кабинеты из строки: «105», «12/105», «12 и 105», «12, 105», «каб. 12, 105». */
 function parseRooms(text) {
   const t = String(text).replace(/^каб\.?\s*/i, '');
-  const parts = t.split(/[\/\\,;иИ+&]|\s+/).map((x) => x.trim()).filter(Boolean);
+  const parts = t.split(/[\/\\,;+&]|(?<=\d)и(?=\d)|\s+/i);
   const rooms = [];
   for (const part of parts) {
     const m = part.match(/^(\d{1,4})([а-яa-z]?)$/i);
@@ -110,16 +98,46 @@ function isRoomToken(text) {
 
 /** Строка расписания вида «9:00–9:45» / «9.00-9.45» / «09:00». */
 function parseTime(text) {
-  const m = String(text).match(/(\d{1,2})[:.](\d{2})\s*[-–—]?\s*(\d{1,2})?[:.]?(\d{2})?/);
+  const m = String(text).trim().match(/^(\d{1,2})\s*[:.]\s*([0-5]\d)(?:\s*[-–—−]?\s*(\d{1,2})\s*[:.]\s*([0-5]\d))?$/);
   if (!m) return null;
+  if (Number(m[1]) > 23 || Number(m[3]) > 23) return null;
   const start = Number(m[1]) * 60 + Number(m[2]);
-  if (start > 24 * 60) return null;
-  const end = m[3] ? Number(m[3]) * 60 + Number(m[4]) : start + 45;
-  return { start, end };
+  const end = m[3] ? Number(m[3]) * 60 + Number(m[4]) : Math.min(start + 45, 1439);
+  return end > start ? { start, end } : null;
+}
+
+function splitLineTime(words) {
+  const sorted = [...words].sort((a, b) => a.x - b.x);
+  const remaining = [];
+  let time = null;
+  for (let i = 0; i < sorted.length; i++) {
+    let text = sorted[i].text;
+    let match = null;
+    for (let j = i + 1; j < Math.min(i + 3, sorted.length); j++) {
+      const prev = sorted[j - 1];
+      const next = sorted[j];
+      if (next.x - prev.x - prev.w > Math.max(prev.h, next.h) * 1.5) break;
+      text += ' ' + next.text;
+      match = /[-–—−]/.test(text) ? parseTime(text) : null;
+      if (match) {
+        i = j;
+        break;
+      }
+    }
+    match ??= parseTime(sorted[i].text);
+    if (match) time ??= match;
+    else remaining.push(sorted[i]);
+  }
+  return { time, words: remaining };
+}
+
+function lineHeight(words) {
+  const heights = words.map((w) => w.h).filter((h) => h > 0).sort((a, b) => a - b);
+  return heights[Math.floor(heights.length / 2)] || 14;
 }
 
 /** Группируем слова в строки по вертикали. */
-function groupLines(words, yTol = 14) {
+function groupLines(words, yTol = lineHeight(words) * 0.6) {
   const ws = [...words].sort((a, b) => (a.y + a.h / 2) - (b.y + b.h / 2));
   const lines = [];
   for (const w of ws) {
@@ -143,7 +161,7 @@ function groupLines(words, yTol = 14) {
 /**
  * Главная функция: из списка слов строит расписание.
  * @param words [{text,x,y,w,h}]
- * @returns { lessons: [{day, subject, room, start, end, raw}], rows: [[cell...]], warnings: [] }
+ * @returns { lessons: [{day, subject, room, start, end, raw}], warnings: [] }
  */
 function wordsToSchedule(words, defaultDay = null) {
   const warnings = [];
@@ -152,101 +170,39 @@ function wordsToSchedule(words, defaultDay = null) {
   // --- Шапка с днями: линия, где больше всего слов с днями ---
   let header = null;
   for (const ln of lines) {
-    const hits = ln.ws.filter((w) => detectDay(w.text));
-    if (!header || hits.length > header.hits) header = { line: ln, hits };
+    const hits = new Map();
+    for (const word of ln.ws) {
+      const day = detectDay(word.text);
+      if (day && !hits.has(day.day)) hits.set(day.day, word);
+    }
+    if (!header || hits.size > header.hits.size) header = { line: ln, hits };
   }
 
-  if (!header || header.hits.length < 2) {
-    // Шапки с днями нет — часто расписание приходит без дня.
-    // Если день задан (выбор в интерфейсе), все уроки пишем на него.
+  if (!header || header.hits.size < 2) {
+    const titleIndex = lines.findIndex((line) => line.ws.length === 1 && detectDay(line.ws[0].text));
+    if (titleIndex >= 0) {
+      const { day } = detectDay(lines[titleIndex].ws[0].text);
+      return singleDayList(lines.slice(titleIndex + 1).flatMap((line) => line.ws), defaultDay ?? day, warnings);
+    }
     if (defaultDay != null) return singleDayList(words, defaultDay, warnings);
-    return fromColumns(words, warnings);
+    warnings.push('Не нашёл дни на картинке. Выбери день для расписания на один день или вставь текст вручную.');
+    return { lessons: [], warnings };
   }
 
   // Столбцы по дням: берём центр каждого слова-дня из шапки
-  const dayCols = header.hits
-    .map((w) => ({ day: detectDay(w.text).day, short: detectDay(w.text).short, x: w.x + w.w / 2 }))
+  const dayCols = Array.from(header.hits, ([day, w]) => ({ day, x: w.x + w.w / 2 }))
     .sort((a, b) => a.x - b.x);
+  const first = dayCols[0].x;
+  const last = dayCols.at(-1).x;
+  const left = first - (dayCols[1].x - first) / 2;
+  const right = last + (last - dayCols.at(-2).x) / 2;
   const dayByCol = (x) => {
-    let best = null, bestD = Infinity;
-    for (const c of dayCols) {
-      const d = Math.abs(c.x - x);
-      if (d < bestD) { bestD = d; best = c; }
-    }
-    // допускаем, что слово стоит в соседнем столбце только если далеко от границ
-    const halfGap = dayCols.length > 1 ? Math.min(...dayCols.slice(1).map((c, i) => c.x - dayCols[i].x)) / 2 : 200;
-    return bestD <= halfGap * 1.1 ? best : null;
+    if (x < left || x > right) return null;
+    return dayCols.find((col, i) => i === dayCols.length - 1 || x <= (col.x + dayCols[i + 1].x) / 2);
   };
 
-  // Все слова ниже шапки, кроме самих дней-дублей
-  const body = words.filter((w) => w.y > header.line.cy + 4 && !detectDay(w.text));
-
-  // Группируем в строки; строка = набор ячеек по дням
-  const bodyLines = groupLines(body);
-
-  // Строки сетки: каждая строка — { cells: Map(day -> [words]), times: [...] }
-  const rows = [];
-  for (const ln of bodyLines) {
-    const cells = new Map();
-    const times = ln.ws.map((w) => parseTime(w.text)).filter(Boolean);
-    for (const w of ln.ws) {
-      if (parseTime(w.text)) continue;
-      const col = dayByCol(w.x + w.w / 2);
-      if (!col) continue;
-      if (!cells.has(col.day)) cells.set(col.day, []);
-      cells.get(col.day).push(w);
-    }
-    if (!cells.size) continue;
-    rows.push({ cells, times, cy: ln.cy });
-  }
-
-  // Склейка ячеек: если в ячейке нет кабинета (цифры), а в следующей строке
-  // того же дня есть — это продолжение того же урока (время в левой колонке).
-  // Кабинеты могут стоять строкой ниже (индекс «Физика₄₀₄» на картинке).
-  const dayOrder = dayCols.map((d) => d.day);
-  const merged = [];
-  for (let i = 0; i < rows.length; i++) {
-    const r = rows[i];
-    const cells = new Map();
-    for (const [day, ws] of r.cells) cells.set(day, [...ws]);
-    const times = r.times.slice();
-    const next = rows[i + 1];
-    if (next) {
-      for (const day of dayOrder) {
-        const cur = cells.get(day);
-        if (!cur) continue;
-        const hasRoom = cur.some((w) => isRoomToken(w.text) || /^\d{1,4}[а-яa-z]?$/i.test(w.text));
-        const nx = next.cells.get(day);
-        const nxHasRoom = nx && nx.some((w) => isRoomToken(w.text) || /^\d{1,4}[а-яa-z]?$/i.test(w.text));
-        if (!hasRoom && nxHasRoom) {
-          cells.set(day, [...cur, ...nx]);
-          next.cells.delete(day);
-          if (next.times.length && !times.length) times.push(...next.times);
-        }
-      }
-    }
-    merged.push({ cells, times });
-  }
-
-  const lessons = [];
-  for (const r of merged) {
-    for (const [day, wordsInCell] of r.cells) {
-      const parsed = parseLessonLine(wordsInCell);
-      if (!parsed || !parsed.subject) continue;
-      const t = r.times.length ? r.times[0] : null;
-      lessons.push({
-        day,
-        subject: parsed.subject,
-        rooms: parsed.rooms,
-        room: parsed.rooms[0] || '',
-        start: t ? t.start : null,
-        end: t ? t.end : null,
-        raw: wordsInCell.map((w) => w.text).join(' '),
-        fromGrid: true
-      });
-    }
-  }
-
+  const body = lines.slice(lines.indexOf(header.line) + 1);
+  const lessons = readLessonRows(body, (w) => dayByCol(w.x + w.w / 2)?.day, lineHeight(words));
   lessons.sort((a, b) => a.day - b.day || (a.start ?? 9999) - (b.start ?? 9999));
   if (!lessons.length) warnings.push('В сетке не нашлось уроков — проверь, что видны дни и кабинеты.');
   if (lessons.length && lessons.some((l) => l.start === null)) {
@@ -255,8 +211,6 @@ function wordsToSchedule(words, defaultDay = null) {
   return { lessons, warnings };
 }
 
-/** Расписание без шапки: все строки пишем на один день.
- *  Поддерживает и «предмет + кабинет в одной строке», и «предмет», «кабинет» в соседних строках. */
 /** Разбирает одну строку урока (все слова строки, уже без времени).
  *  Понимает:
  *   «Физика 404» — предмет + кабинет (индекс рядом с названием);
@@ -268,11 +222,10 @@ function parseLessonLine(wordsInLine) {
   const teachers = [];
   const rooms = [];
   const subjectParts = [];
-  const looseNumbers = [];
 
   let teacherMode = false; // после первого учителя «Фамилия И.О.» идут его/чужие токены
-  for (const w of ws) {
-    const t = String(w.text).trim();
+  for (let i = 0; i < ws.length; i++) {
+    const t = String(ws[i].text).trim();
     if (!t || NOISE_WORDS.test(t)) continue;
     if (t === '/' || t === '|' || t === '\\') continue;
 
@@ -281,31 +234,25 @@ function parseLessonLine(wordsInLine) {
       teachers.push(t.replace(/[:：]\d$/, '').trim());
       continue;
     }
+    const next = ws[i + 1]?.text.trim();
+    if (/^[А-ЯЁ][а-яё]+$/.test(t) && TEACHER_INITIALS.test(next ?? '')) {
+      teachers.push(t + ' ' + next.replace(/[:：]\d$/, ''));
+      teacherMode = true;
+      i++;
+      continue;
+    }
     if (teacherMode && /^[А-ЯЁ][а-яё]+$/.test(t)) {
       // вторая фамилия без инициалов: «Кумшанко»
       teachers.push(t);
       continue;
     }
 
-    // «Баранов Е.Н.:1» может прийти разбитым: «Баранов», «Е.Н.:1»
-    if (/^[А-ЯЁ]\.\s*[А-ЯЁ]?\.?:?\d?$/.test(t) && subjectParts.length) {
-      const prev = subjectParts.pop();
-      teachers.push(prev.replace(/[:：]\d$/, '') + ' ' + t.replace(/[:：]\d$/, '').trim());
-      continue;
-    }
-
     if (isRoomToken(t)) { rooms.push(...parseRooms(t)); continue; }
-
-    // Отдельные числа — «301» из «/ 301 401» или индекс кабинета под предметом
-    if (/^\d{1,4}[а-яa-z]?$/i.test(t)) { looseNumbers.push(t); continue; }
 
     subjectParts.push(t);
   }
 
-  // Числа в конце строки — это кабинеты, если уже есть учителя или разделитель
-  if (looseNumbers.length) rooms.push(...looseNumbers);
-
-  let subjectText = subjectParts.join(' ').replace(/\s+/g, ' ').trim();
+  const subjectText = subjectParts.join(' ').replace(/\s+/g, ' ').trim();
   const subject = detectSubject(subjectText) || subjectText;
 
   const onlyRooms = !subjectText && rooms.length > 0;
@@ -313,90 +260,67 @@ function parseLessonLine(wordsInLine) {
   return { subject, rooms, teachers, onlyRooms };
 }
 
-/** Расписание без шапки-дней (как школьная выгрузка «8а»): все уроки — на один день.
- *  Работает в двух вариантах:
- *   — время и предмет в одной строке (картинка с колонкой «Время»);
- *   — время отдельными строками/колонкой, кабинет может стоять строкой ниже. */
-function singleDayList(words, day, warnings) {
-  const lines = groupLines(words);
+function readLessonRows(lines, dayForWord, height) {
+  const rows = lines.map(({ cy, ws }) => {
+    const { time, words } = splitLineTime(ws);
+    const cells = new Map();
+    for (const word of words) {
+      const day = dayForWord(word);
+      if (day == null) continue;
+      if (!cells.has(day)) cells.set(day, []);
+      cells.get(day).push(word);
+    }
+    const entries = Array.from(cells, ([day, cell]) => ({
+      day, parsed: parseLessonLine(cell), raw: cell.map((word) => word.text).join(' ')
+    })).filter(({ parsed }) => parsed);
+    return { cy, time, entries, hasSubject: entries.some(({ parsed }) => parsed.subject) };
+  });
 
-  // Строки со временем — опорные точки
-  const timeLines = [];
-  for (const ln of lines) {
-    const t = ln.ws.map((w) => parseTime(w.text)).find(Boolean);
-    if (t) timeLines.push({ cy: ln.cy, start: t.start, end: t.end });
+  // Время иногда стоит выше или ниже предметов в той же строке таблицы.
+  for (const [i, row] of rows.entries()) {
+    if (!row.time || row.hasSubject) continue;
+    const neighbors = [rows[i - 1], rows[i + 1]].filter((other) =>
+      other?.hasSubject && !other.time && Math.abs(other.cy - row.cy) <= height * 2
+    );
+    neighbors.sort((a, b) => Math.abs(a.cy - row.cy) - Math.abs(b.cy - row.cy));
+    if (neighbors.length) {
+      neighbors[0].time = row.time;
+      row.time = null;
+    }
   }
-
-  const hasInlineTime = lines.some((ln) =>
-    ln.ws.some((w) => parseTime(w.text)) && ln.ws.some((w) => !parseTime(w.text))
-  );
 
   const lessons = [];
-  let pending = null; // строка-предмет, ждущая кабинет
-
-  const attachTime = (cy) => {
-    let best = null, bestD = Infinity;
-    for (const t of timeLines) {
-      const d = Math.abs(t.cy - cy);
-      if (d < bestD) { bestD = d; best = t; }
-    }
-    return bestD <= 90 ? best : null;
-  };
-
-  for (const ln of lines) {
-    const ws = ln.ws.filter((w) => !parseTime(w.text));
-    if (!ws.length) continue;
-
-    const parsed = parseLessonLine(ws);
-    if (!parsed) continue;
-
-    const onlyRooms = parsed.onlyRooms;
-    if (onlyRooms) {
-      if (pending) {
-        pending.rooms = parsed.rooms;
-        pending.teachers = parsed.teachers.length ? parsed.teachers : pending.teachers;
-        const t = attachTime(pending.cy);
-        lessons.push(makeLesson(day, pending.subject, pending.rooms, pending.cy, t));
-        pending = null;
-      } else if (lessons.length) {
-        // кабинет пришёл строкой позже, а предмет уже сохранён без кабинета
-        const last = lessons[lessons.length - 1];
-        if (!last.rooms.length) {
-          last.rooms = parsed.rooms;
-          last.room = parsed.rooms[0] || '';
+  const previous = new Map();
+  for (const row of rows) {
+    if (row.time) previous.clear();
+    for (const { day, parsed, raw } of row.entries) {
+      if (parsed.onlyRooms) {
+        const last = previous.get(day);
+        if (last && !last.lesson.rooms.length && row.cy - last.cy <= height * 2.5) {
+          last.lesson.rooms = parsed.rooms;
+          last.lesson.room = parsed.rooms[0];
+          last.lesson.raw += ' ' + raw;
         }
+        continue;
       }
-      continue;
+      const lesson = makeLesson(day, parsed.subject, parsed.rooms, row.time, raw);
+      lessons.push(lesson);
+      previous.set(day, { cy: row.cy, lesson });
     }
-
-    // Всё, что не похоже на предмет, пропускаем
-    if (!parsed.subject && !parsed.rooms.length) continue;
-
-    if (!parsed.rooms.length && !hasInlineTime) {
-      // предмет без кабинета — возможно, кабинет в следующей строке
-      pending = parsed;
-      pending.cy = ln.cy;
-      continue;
-    }
-
-    const t = attachTime(ln.cy);
-    lessons.push(makeLesson(day, parsed.subject, parsed.rooms, ln.cy, t));
-    pending = null;
   }
+  return lessons;
+}
 
-  if (pending) {
-    const t = attachTime(pending.cy);
-    lessons.push(makeLesson(day, pending.subject, pending.rooms || [], pending.cy, t));
-  }
-
-  if (lessons.length && lessons.every((l) => l.start == null)) {
-    warnings.push('На картинке не нашлось времени — впиши его на экране проверки.');
+function singleDayList(words, day, warnings) {
+  const lessons = readLessonRows(groupLines(words), (w) => detectDay(w.text) ? null : day, lineHeight(words));
+  if (lessons.some((l) => l.start == null)) {
+    warnings.push('У части уроков не нашлось времени — допиши его вручную на экране проверки.');
   }
   if (!lessons.length) warnings.push('Не нашёл уроков — проверь картинку или вставь текст.');
   return { lessons, warnings };
 }
 
-function makeLesson(day, subject, rooms, cy, time) {
+function makeLesson(day, subject, rooms, time, raw) {
   return {
     day,
     subject,
@@ -404,14 +328,9 @@ function makeLesson(day, subject, rooms, cy, time) {
     room: rooms[0] || '',
     start: time ? time.start : null,
     end: time ? time.end : null,
-    raw: subject + (rooms.length ? ' ' + rooms.join('/') : ''),
+    raw,
     fromGrid: true
   };
-}
-
-function fromColumns(words, warnings) {
-  warnings.push('Не нашёл строку с днями. Если расписание расположено строками (Пн: …), вставь текст вручную.');
-  return { lessons: [], warnings };
 }
 
 if (typeof module !== 'undefined') module.exports = { wordsToSchedule, detectDay, detectSubject, parseTime, groupLines, normWord, parseRooms, isRoomToken, parseLessonLine, singleDayList };
