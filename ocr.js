@@ -1,7 +1,5 @@
-/* Распознавание расписания с картинки-сетки.
-   Слова приходят списком с координатами. Мы раскладываем их по таблице:
-   строка-шапка с днями, «предмет + кабинет» по парам строк, время
-   по строкам расписания уроков.
+/* Распознавание расписания по координатам слов.
+   Читаем заполненные строки сверху вниз, добавляем кабинеты и время, если они видны.
 
    Файл не знает про OCR (Tesseract или что-то ещё) — ему нужен только
    список слов вида { text, x, y, w, h }. */
@@ -28,24 +26,10 @@ function normWord(s) {
     .replace(/\s+/g, '');
 }
 
-/** Ищем день: только целое слово «пн», «понедельник», «ср» и т.п.
- *  «8а», «Англ», «История» днём не считаются. */
-const DAY_EXACT = {
-  'пн': 1, 'пон': 1, 'понедельник': 1,
-  'вт': 2, 'втор': 2, 'вторник': 2,
-  'ср': 3, 'среда': 3,
-  'чт': 4, 'четв': 4, 'четверг': 4,
-  'пт': 5, 'пятн': 5, 'пятница': 5,
-  'сб': 6, 'суб': 6, 'суббота': 6,
-  'вс': 0, 'воскр': 0, 'воскресенье': 0,
-};
-const DAY_SHORT = { 0: 'Вс', 1: 'Пн', 2: 'Вт', 3: 'Ср', 4: 'Чт', 5: 'Пт', 6: 'Сб' };
+const TABLE_HEADINGS = /^(пн|пон|понедельник|вт|втор|вторник|ср|среда|чт|четв|четверг|пт|пятн|пятница|сб|суб|суббота|вс|воскр|воскресенье|класс|кабинет|учитель|предмет|время|расписание|урок|уроки)$/;
 
-function detectDay(text) {
-  const n = normWord(text);
-  if (!Object.hasOwn(DAY_EXACT, n)) return null;
-  const day = DAY_EXACT[n];
-  return { day, short: DAY_SHORT[day] };
+function isScheduleHeader(text) {
+  return TABLE_HEADINGS.test(normWord(text));
 }
 
 const SUBJECT_HINTS = {
@@ -103,8 +87,8 @@ function parseTime(text) {
   if (!m) return null;
   if (Number(m[1]) > 23 || Number(m[3]) > 23) return null;
   const start = Number(m[1]) * 60 + Number(m[2]);
-  const end = m[3] ? Number(m[3]) * 60 + Number(m[4]) : Math.min(start + 45, 1439);
-  return end > start ? { start, end } : null;
+  const end = m[3] ? Number(m[3]) * 60 + Number(m[4]) : null;
+  return end === null || end > start ? { start, end } : null;
 }
 
 function splitLineTime(words) {
@@ -162,61 +146,13 @@ function groupLines(words, yTol = lineHeight(words) * 0.6) {
 /**
  * Главная функция: из списка слов строит расписание.
  * @param words [{text,x,y,w,h}]
- * @returns { lessons: [{day, subject, room, start, end, raw}], warnings: [] }
+ * @returns { lessons: [{subject, rooms, start, end}], warnings: [] }
  */
-function wordsToSchedule(words, defaultDay = null) {
-  const warnings = [];
-  const lines = groupLines(words);
-
-  // --- Шапка с днями: линия, где больше всего слов с днями ---
-  let header = null;
-  for (const ln of lines) {
-    const hits = new Map();
-    for (const word of ln.ws) {
-      const day = detectDay(word.text);
-      if (day && !hits.has(day.day)) hits.set(day.day, word);
-    }
-    if (!header || hits.size > header.hits.size) header = { line: ln, hits };
-  }
-
+function wordsToSchedule(words) {
   const height = lineHeight(words);
-  let lessons = [];
-  if (header?.hits.size >= 2) {
-    // Столбцы по дням: берём центр каждого слова-дня из шапки.
-    const dayCols = Array.from(header.hits, ([day, w]) => ({ day, x: w.x + w.w / 2 }))
-      .sort((a, b) => a.x - b.x);
-    const first = dayCols[0].x;
-    const last = dayCols.at(-1).x;
-    const left = first - (dayCols[1].x - first) / 2;
-    const right = last + (last - dayCols.at(-2).x) / 2;
-    const body = lines.slice(lines.indexOf(header.line) + 1);
-    lessons = readLessonRows(body, (w) => {
-      const x = w.x + w.w / 2;
-      if (x < left || x > right) return undefined;
-      return dayCols.find((col, i) => i === dayCols.length - 1 || x <= (col.x + dayCols[i + 1].x) / 2).day;
-    }, height);
-    lessons.sort((a, b) => a.day - b.day || (a.start ?? 9999) - (b.start ?? 9999));
-  }
-  if (!lessons.length) lessons = readDaySections(lines, defaultDay, height);
-  if (!lessons.length) warnings.push('На картинке не нашлось уроков. Попробуй более чёткий снимок или вставь текст расписания.');
-  if (lessons.some((l) => l.day === null)) warnings.push('Выбери день для уроков, у которых он остался пустым.');
-  if (lessons.some((l) => l.start === null)) warnings.push('Заполни пропущенное время начала уроков.');
+  const lessons = readLessonRows(groupLines(words), height);
+  const warnings = lessons.length ? [] : ['На картинке не нашлось уроков. Попробуй более чёткий снимок или вставь текст расписания.'];
   return { lessons, warnings };
-}
-
-// День может быть заголовком блока или первым словом строки с уроком.
-function readDaySections(lines, defaultDay, height) {
-  const sections = [{ day: defaultDay, lines: [] }];
-  for (const line of lines) {
-    const words = [...line.ws].sort((a, b) => a.x - b.x);
-    const day = detectDay(words[0].text);
-    if (day) {
-      sections.push({ day: day.day, lines: [] });
-      words.shift();
-    }
-    if (words.length) sections.at(-1).lines.push({ cy: line.cy, ws: words });
-  }
-  return sections.flatMap((section) => readLessonRows(section.lines, () => section.day, height));
 }
 
 /** Разбирает одну строку урока (все слова строки, уже без времени).
@@ -234,7 +170,7 @@ function parseLessonLine(wordsInLine) {
   let teacherMode = false; // после первого учителя «Фамилия И.О.» идут его/чужие токены
   for (let i = 0; i < ws.length; i++) {
     const t = String(ws[i].text).trim();
-    if (!t || NOISE_WORDS.test(t)) continue;
+    if (!t || NOISE_WORDS.test(t) || isScheduleHeader(t)) continue;
     if (/^[\/\\|]+$/.test(t)) continue;
 
     if (isTeacherToken(t)) {
@@ -276,19 +212,27 @@ function parseLessonLine(wordsInLine) {
   return { subject, rooms, teachers, onlyRooms };
 }
 
-function readLessonRows(lines, dayForWord, height) {
+function readLessonRows(lines, height) {
   const rows = lines.map(({ cy, ws }) => {
     const { time, words } = splitLineTime(ws);
-    const cells = new Map();
+    const cells = [];
+    let right = -Infinity;
+    let hasText = false;
     for (const word of words) {
-      const day = dayForWord(word);
-      if (day === undefined) continue;
-      if (!cells.has(day)) cells.set(day, []);
-      cells.get(day).push(word);
+      if (isScheduleHeader(word.text)) continue;
+      if (!cells.length || (hasText && detectSubject(word.text) && word.x - right > height * 2)) {
+        cells.push([]);
+        hasText = false;
+      }
+      cells.at(-1).push(word);
+      hasText ||= /\p{L}/u.test(word.text) && !isRoomToken(word.text);
+      right = Math.max(right, word.x + word.w);
     }
-    const entries = Array.from(cells, ([day, cell]) => ({
-      day, parsed: parseLessonLine(cell), raw: cell.map((word) => word.text).join(' ')
-    })).filter(({ parsed }) => parsed);
+    const entries = cells.map((cell) => {
+      // Маленькое число в начале строки обычно служит номером урока.
+      if (/^\d{1,2}$/.test(cell[0].text) && cell.slice(1).some((w) => detectSubject(w.text))) cell.shift();
+      return { x: cell[0].x, parsed: parseLessonLine(cell) };
+    }).filter(({ parsed }) => parsed);
     return { cy, time, entries, hasSubject: entries.some(({ parsed }) => parsed.subject) };
   });
 
@@ -306,38 +250,28 @@ function readLessonRows(lines, dayForWord, height) {
   }
 
   const lessons = [];
-  const previous = new Map();
+  let previous = [];
+  let previousY = -Infinity;
   for (const row of rows) {
-    if (row.time) previous.clear();
-    for (const { day, parsed, raw } of row.entries) {
+    if (row.time || row.cy - previousY > height * 2.5) previous = [];
+    const current = [];
+    for (const { x, parsed } of row.entries) {
       if (parsed.onlyRooms) {
-        const last = previous.get(day);
-        if (last && !last.lesson.rooms.length && row.cy - last.cy <= height * 2.5) {
-          last.lesson.rooms = parsed.rooms;
-          last.lesson.room = parsed.rooms[0];
-          last.lesson.raw += ' ' + raw;
-        }
+        const closest = previous.reduce((best, entry) =>
+          !best || Math.abs(entry.x - x) < Math.abs(best.x - x) ? entry : best, null);
+        if (closest && !closest.lesson.rooms.length) closest.lesson.rooms = parsed.rooms;
         continue;
       }
-      const lesson = makeLesson(day, parsed.subject, parsed.rooms, row.time, raw);
+      const lesson = { subject: parsed.subject, rooms: parsed.rooms, start: row.time?.start ?? null, end: row.time?.end ?? null };
       lessons.push(lesson);
-      previous.set(day, { cy: row.cy, lesson });
+      current.push({ x, lesson });
+    }
+    if (current.length) {
+      previousY = row.cy;
+      previous = current;
     }
   }
   return lessons;
 }
 
-function makeLesson(day, subject, rooms, time, raw) {
-  return {
-    day,
-    subject,
-    rooms,
-    room: rooms[0] || '',
-    start: time ? time.start : null,
-    end: time ? time.end : null,
-    raw,
-    fromGrid: true
-  };
-}
-
-if (typeof module !== 'undefined') module.exports = { wordsToSchedule, detectDay, detectSubject, parseTime, groupLines, normWord, parseRooms, isRoomToken, parseLessonLine };
+if (typeof module !== 'undefined') module.exports = { wordsToSchedule, detectSubject, parseTime, groupLines, normWord, parseRooms, isRoomToken, parseLessonLine };

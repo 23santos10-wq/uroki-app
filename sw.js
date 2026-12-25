@@ -1,5 +1,5 @@
 /* Офлайн-кэш: приложение работает без сети после первого открытия. */
-const CACHE = 'uroki-v7';
+const CACHE = 'uroki-v8';
 const OCR_CACHE = 'uroki-v4-ocr';
 const FILES = ['./', './index.html', './style.css', './app.js', './ocr.js', './manifest.json', './icon.svg'];
 
